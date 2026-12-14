@@ -1,0 +1,560 @@
+diff --git a/python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py b/python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py
+index f24074e..1426858 100644
+--- a/python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py
++++ b/python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py
+@@ -25,7 +25,7 @@ class RaggedVerifyWindow(msgspec.Struct, frozen=True):
+     verify_ids: torch.Tensor
+     # Each packed lane's flat position in the `[bs, verify_num_draft_tokens]`
+     # verify window, -1 on a padded lane.
+-    window_index: Optional[torch.Tensor]
++    window_index: Optional[torch.Tensor | slice]
+ 
+ 
+ class BuildRaggedVerifyWindow:
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index f14ec04..c695301 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2082,6 +2082,11 @@ class Envs:
+     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
+     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
+     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
++    # Compact DSpark, CUDA decode bs=[1], one rank: capture every prefix
++    # from anchor + one draft to the full block. Price these widths with
++    # --speculative-dspark-sps-table-path (whole steps/sec, NOT tokens/sec).
++    # This adds graph captures; without a table the planner still verifies all.
++    SGLANG_DSPARK_SINGLE_REQUEST_GRAPHS = EnvBool(False)
+     SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE = EnvBool(False)
+     # Skip draft_extend while adaptive spec is at steps=0 (drafting disabled).
+     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index c571573..4e69bd0 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -1103,15 +1103,23 @@ class SchedulerBatchResultProcessor:
+         return retained, rejected
+ 
+     def resolve_output_ids(
+-        self, result: GenerationBatchResult, batch: ScheduleBatch
++        self,
++        result: GenerationBatchResult,
++        batch: ScheduleBatch,
++        *,
++        ready_rows: Optional[List[bool]] = None,
+     ) -> List[List[int]]:
+         """Per row, the output ids ``result`` adds to req.output_ids, memoized on
+         it. Advances the grammar FSM, cutting a decode run where it terminates."""
+         if result.output_ids is not None:
+             return result.output_ids
+-        still_in_batch_rows = self._rows_still_in_batch(batch)
+-        if result.copy_done is not None:
+-            result.copy_done.synchronize()
++        # Emit and retire have already waited for the copy and checked
++        # row membership. The scheduler's sampling barrier has not.
++        still_in_batch_rows = ready_rows
++        if still_in_batch_rows is None:
++            still_in_batch_rows = self._rows_still_in_batch(batch)
++            if result.copy_done is not None:
++                result.copy_done.synchronize()
+         next_token_ids = result.next_token_ids
+         # CUDA workers return a tensor, MLX a host list[int].
+         if torch.is_tensor(next_token_ids):
+@@ -1230,7 +1238,9 @@ class SchedulerBatchResultProcessor:
+         materialize_typed_customized_info(logits_output)
+         # Reads each request's length before this result's tokens extend it.
+         self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
+-        output_ids = self.resolve_output_ids(result, batch)
++        output_ids = self.resolve_output_ids(
++            result, batch, ready_rows=still_in_batch_rows
++        )
+ 
+         accept_lens = result.accept_lens_cpu
+         block_accept_lens = (
+@@ -1534,7 +1544,9 @@ class SchedulerBatchResultProcessor:
+         logits_output: LogitsProcessorOutput,
+     ) -> Tuple[List[List[int]], Optional[List[float]]]:
+         next_token_logprobs = None
+-        output_ids = self.resolve_output_ids(result, batch)
++        output_ids = self.resolve_output_ids(
++            result, batch, ready_rows=still_in_batch_rows
++        )
+         if not batch.spec_algorithm.is_none():
+             self._settle_spec_v2_verify(result, batch, still_in_batch_rows, output_ids)
+ 
+diff --git a/python/sglang/srt/managers/scheduler_components/output_streamer.py b/python/sglang/srt/managers/scheduler_components/output_streamer.py
+index f9f1f78..e135190 100644
+--- a/python/sglang/srt/managers/scheduler_components/output_streamer.py
++++ b/python/sglang/srt/managers/scheduler_components/output_streamer.py
+@@ -265,6 +265,21 @@ class SchedulerOutputStreamer:
+         skip_req: Optional[Req] = None,
+         is_idle_batch: bool = False,
+     ):
++        # Most non-streaming decode steps have nothing to send. Avoid the
++        # per-field accumulator lists, but keep finish, heartbeat, custom
++        # output and idle handling on the normal path.
++        if (
++            len(reqs) == 1
++            and not is_idle_batch
++            and not self.has_additional_customized_info
++        ):
++            req = reqs[0]
++            if (
++                not req.stream
++                and not req.finished()
++                and len(req.output_ids) % DEFAULT_FORCE_STREAM_INTERVAL != 0
++            ):
++                return
+         return_hidden_states = any(
+             req.return_hidden_states for req in reqs if req is not skip_req
+         )
+diff --git a/python/sglang/srt/mem_cache/allocation.py b/python/sglang/srt/mem_cache/allocation.py
+index 5bdc3bf..8188062 100644
+--- a/python/sglang/srt/mem_cache/allocation.py
++++ b/python/sglang/srt/mem_cache/allocation.py
+@@ -944,9 +944,9 @@ def alloc_for_spec_decode(
+     *,
+     reqs: list[Req],
+     req_pool_indices: torch.Tensor,
+-    cur_kv_lens: torch.Tensor,
++    cur_kv_lens: Optional[torch.Tensor],
+     cur_kv_lens_cpu: torch.Tensor,
+-    nxt_kv_lens: torch.Tensor,
++    nxt_kv_lens: Optional[torch.Tensor],
+     nxt_kv_lens_cpu: torch.Tensor,
+     num_needed_tokens: int,
+     batch: Optional[ScheduleBatch] = None,
+@@ -965,6 +965,7 @@ def alloc_for_spec_decode(
+         )
+ 
+     if num_needed_tokens > 0:
++        assert cur_kv_lens is not None and nxt_kv_lens is not None
+         if tree_cache.token_to_kv_pool_allocator.page_size == 1:
+             out_cache_loc = alloc_token_slots(tree_cache, num_needed_tokens)
+         else:
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index 875430d..653227e 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -484,6 +484,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
+             and not self.model_runner.is_draft_worker
+         )
++        self.dspark_single_widths = (
++            self.ragged_verify_mode
++            and envs.SGLANG_DSPARK_SINGLE_REQUEST_GRAPHS.get()
++            and model_runner.spec_algorithm.is_dspark()
++            and self.max_bs == 1
++            and get_parallel().tp_size == get_parallel().pp_size == 1
++            and not get_parallel().attn_dp_enabled
++            and torch.device(self.device).type == "cuda"
++            and torch.version.hip is None
++            and not envs.SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE.get()
++        )
+         self.capture_num_tokens: Optional[list[int]] = (
+             self._build_ragged_verify_token_buckets()
+             if self.ragged_verify_mode
+@@ -809,6 +820,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             self.model_runner.shared_read_done_event = read_done
+ 
+     def _build_ragged_verify_token_buckets(self) -> list[int]:
++        if self.dspark_single_widths:
++            return list(range(2, self.captured_req_width + 1))
+         buckets = sorted({bs * self.captured_req_width for bs in self.capture_bs})
+         assert buckets and buckets[0] > 0, f"{buckets=}"
+         return buckets
+@@ -957,11 +970,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+         self._captured_ragged_layouts[num_tokens] = layout
+         return layout
+ 
++    def single_request_verify_layout(self, width: int):
++        # A one-slot capture is already [width] with indptr [0, width].
++        # The single-request planner never dispatches a padded prefix.
++        return self._captured_ragged_layouts[width]
++
+     def _stage_ragged_verify_layout(self, ragged_layout, graph_size_key: int) -> None:
+         # Without this refresh every replay reuses the capture-time synthetic
+         # verify_lens / qo_indptr and mis-slices the packed q rows.
+         cap_layout = self._captured_ragged_layouts.get(graph_size_key)
+-        if cap_layout is None:
++        if cap_layout is None or cap_layout is ragged_layout:
+             return
+         from sglang.kernels.ops.speculative.ragged_verify_kernels import (
+             PaddedLayout,
+@@ -1162,7 +1180,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+         """
+         if getattr(self, "_profiler", None) is None:
+             return
+-        parts = [f"bs_{bs}"]
++        parts = [f"tokens_{bs}" if self.dspark_single_widths else f"bs_{bs}"]
+         if attention_variant is not None:
+             parts.append(attention_variant)
+         if logits_variant is not None:
+@@ -1461,14 +1479,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             self.model_runner.gpu_id,
+             empty_cache=False,
+         )
+-        # Reverse so cuda graphs share memory better.
+-        capture_range = (
+-            tqdm.tqdm(list(reversed(self.capture_bs)))
+-            if get_parallel().tp_rank == 0
+-            else reversed(self.capture_bs)
++        # Only the singleton grid is indexed by token count here. All its
++        # attention variants still see one request, not `width` requests.
++        sizes = (
++            self.capture_num_tokens if self.dspark_single_widths else self.capture_bs
+         )
++        capture_range = reversed(sizes)
++        if get_parallel().tp_rank == 0:
++            capture_range = tqdm.tqdm(list(capture_range))
+         lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
+-        for bs in capture_range:
++        for size in capture_range:
++            bs = 1 if self.dspark_single_widths else size
++            num_tokens = (
++                size if self.dspark_single_widths else bs * self.captured_req_width
++            )
+             attention_variants = (
+                 self.attention_graph_variants.capture_labels
+                 if self._attention_varies_at(bs)
+@@ -1481,7 +1505,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                     empty_cache=False,
+                 )
+                 capture_range.set_description(
+-                    f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"
++                    f"Capturing batches ({bs=} {num_tokens=} {avail_mem=:.2f} GB)"
+                 )
+ 
+             for variant_label in lora_variants:
+@@ -1490,7 +1514,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                         _set_capture_attention_variant(attention_variant)
+                         for logits_variant in self.logits_graph_variants:
+                             self._set_profile_trace_tag(
+-                                bs,
++                                size,
+                                 variant_label,
+                                 attention_variant,
+                                 logits_variant,
+@@ -1500,12 +1524,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                                 self.backend.prepare_capture_forward(
+                                     self.model_runner.model,
+                                     enable_compile=bs in self.compile_bs,
+-                                    num_tokens=bs * self.captured_req_width,
++                                    num_tokens=num_tokens,
+                                     tp_group=get_parallel().tp_group,
+                                 ) as forward,
+                             ):
+                                 self.capture_one_shape(
+-                                    bs,
++                                    size,
+                                     forward,
+                                     variant_label,
+                                     attention_variant,
+@@ -1519,7 +1543,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+         variant_label: Optional[str] = None,
+         attention_variant: Optional[str] = None,
+     ):
+-        num_tokens = size * self.captured_req_width
++        num_tokens = (
++            size if self.dspark_single_widths else size * self.captured_req_width
++        )
+         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
+ 
+         # Sanity-check: --debug-cuda-graph requires breakable backend.
+diff --git a/python/sglang/srt/speculative/dflash_info_v2.py b/python/sglang/srt/speculative/dflash_info_v2.py
+index 2690cdd..8690fe7 100644
+--- a/python/sglang/srt/speculative/dflash_info_v2.py
++++ b/python/sglang/srt/speculative/dflash_info_v2.py
+@@ -122,7 +122,7 @@ class DFlashDraftInputV2(SpecInput):
+         self.num_tokens_for_logprob_per_req = 1
+ 
+     def _ensure_prepare_length_buffers(
+-        self, bs: int, device: torch.device | str
++        self, bs: int, device: torch.device | str, *, need_device: bool = True
+     ) -> None:
+         pin_memory = is_pin_memory_available(device)
+ 
+@@ -150,7 +150,7 @@ class DFlashDraftInputV2(SpecInput):
+                 (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
+             )
+ 
+-        if needs_gpu_alloc(self._prepare_cur_kv_lens_gpu_buf):
++        if need_device and needs_gpu_alloc(self._prepare_cur_kv_lens_gpu_buf):
+             capacity = grown_capacity(self._prepare_cur_kv_lens_gpu_buf)
+             self._prepare_cur_kv_lens_gpu_buf = torch.empty(
+                 (capacity,), dtype=torch.int32, device=device
+@@ -178,30 +178,27 @@ class DFlashDraftInputV2(SpecInput):
+         lags by one iteration; keep it separate from the reserved upper bound that backs
+         the overallocated mapping.
+         """
+-        plan_stream, plan_stream_ctx = _get_overlap_plan_stream(batch.device)
+-
+         bs = batch.batch_size()
+         if bs == 0:
+             return
+ 
+         batch.maybe_evict_swa()
+ 
+-        self._ensure_prepare_length_buffers(bs, batch.device)
+-        assert self._prepare_batch_seq_lens_cpu_buf is not None
+-        assert self._prepare_cur_kv_lens_cpu_buf is not None
+-        assert self._prepare_nxt_kv_lens_cpu_buf is not None
+-        assert self._prepare_cur_kv_lens_gpu_buf is not None
+-        assert self._prepare_nxt_kv_lens_gpu_buf is not None
+-        batch_seq_lens_cpu_t = self._prepare_batch_seq_lens_cpu_buf[:bs]
+-        cur_kv_lens_cpu_t = self._prepare_cur_kv_lens_cpu_buf[:bs]
+-        nxt_kv_lens_cpu_t = self._prepare_nxt_kv_lens_cpu_buf[:bs]
+-
+         allocated_lens, target_lens, num_new_tokens = decode_alloc_targets(
+             batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
+         )
+         target_lens, num_new_tokens = _add_prealloc_pages(
+             batch, target_lens, num_new_tokens
+         )
++        self._ensure_prepare_length_buffers(
++            bs, batch.device, need_device=num_new_tokens > 0
++        )
++        assert self._prepare_batch_seq_lens_cpu_buf is not None
++        assert self._prepare_cur_kv_lens_cpu_buf is not None
++        assert self._prepare_nxt_kv_lens_cpu_buf is not None
++        batch_seq_lens_cpu_t = self._prepare_batch_seq_lens_cpu_buf[:bs]
++        cur_kv_lens_cpu_t = self._prepare_cur_kv_lens_cpu_buf[:bs]
++        nxt_kv_lens_cpu_t = self._prepare_nxt_kv_lens_cpu_buf[:bs]
+ 
+         committed_lens = [int(req.kv.kv_committed_len) for req in batch.reqs]
+         top_ks = [int(req.sampling_params.top_k) for req in batch.reqs]
+@@ -213,7 +210,7 @@ class DFlashDraftInputV2(SpecInput):
+         # page-table copies without a D2H sync, mirroring
+         # eagle_utils.eagle_prepare_for_decode. Backend consumers gate on
+         # seq_lens_cpu, so leaving this set in mirror mode is a no-op.
+-        batch.max_seq_len_host = int(cur_kv_lens_cpu_t.max())
++        batch.max_seq_len_host = max(allocated_lens)
+         committed_seq_lens_sum = sum(committed_lens)
+         nxt_kv_lens_sum = sum(target_lens)
+         max_top_k = max(top_ks)
+@@ -223,6 +220,13 @@ class DFlashDraftInputV2(SpecInput):
+         self.max_top_k = max(max_top_k, 1)
+         self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
+ 
++        # Inside reserved pages only the host bounds check and request KV
++        # bookkeeping run. No device buffers or stream round-trip needed.
++        plan_stream, plan_stream_ctx = (
++            _get_overlap_plan_stream(batch.device)
++            if num_new_tokens > 0
++            else (None, contextlib.nullcontext())
++        )
+         caller_stream = None
+         if plan_stream is not None:
+             caller_stream = torch.get_device_module(batch.device).current_stream()
+@@ -234,11 +238,12 @@ class DFlashDraftInputV2(SpecInput):
+                 # The plan stream must wait for those writes before reading them.
+                 plan_stream.wait_stream(caller_stream)
+ 
+-            cur_kv_lens = self._prepare_cur_kv_lens_gpu_buf[:bs]
+-            nxt_kv_lens = self._prepare_nxt_kv_lens_gpu_buf[:bs]
+-            # Only the allocation below reads the device copies, and only when
+-            # it allocates (most steps stay inside the reserved pages).
++            cur_kv_lens = nxt_kv_lens = None
+             if num_new_tokens > 0:
++                assert self._prepare_cur_kv_lens_gpu_buf is not None
++                assert self._prepare_nxt_kv_lens_gpu_buf is not None
++                cur_kv_lens = self._prepare_cur_kv_lens_gpu_buf[:bs]
++                nxt_kv_lens = self._prepare_nxt_kv_lens_gpu_buf[:bs]
+                 cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
+                 nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
+ 
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_planner.py b/python/sglang/srt/speculative/dspark_components/dspark_planner.py
+index ee2fd6d..494fd54 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_planner.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_planner.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import math
+ from typing import Optional, Union
+ 
+ import msgspec
+@@ -316,13 +317,16 @@ class DSparkVerifyPlanner:
+     def plans_verify_budget(self, *, num_reqs: int) -> bool:
+         """Whether a verify budget can shrink a decode step of ``num_reqs``
+         requests. It cannot when even the shortest plan replays the compact
+-        graph of the full block, as for a single request: the step then
++        graph of the full block, as on a full-block-only grid: the step then
+         verifies every draft and prices no budget."""
+         if (
+             self._ragged_verify_mode is not RaggedVerifyMode.COMPACT
+             or not self._dynamic_graph_tier
+         ):
+             return True
++        if num_reqs == 1 and _single_width_runner(self.model_runner) is not None:
++            # No SPS calibration means verify-all, unless the profiler pins a budget.
++            return not self.is_verify_all
+         full_tier = self._compact_graph_tier(num_reqs * self.verify_num_draft_tokens)
+         floor_tier = self._compact_graph_tier(
+             num_reqs * max(self._schedule_cfg.min_verify_len, 1)
+@@ -451,6 +455,16 @@ class DSparkVerifyPlanner:
+         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
+             return None
+         num_reqs = int(req_pool_indices.shape[0])
++        if num_reqs == 1 and global_num_reqs is None and dp_tier_num_tokens is None:
++            runner = _single_width_runner(self.model_runner)
++            if runner is not None:
++                # With no competing requests, spend the priced prefix even when
++                # the latest confidence dips below epsilon. The graph would run
++                # those rows as padding anyway. Target acceptance still gates KV.
++                width = self.verify_num_draft_tokens
++                if budget is not None and not self.is_verify_all:
++                    width = min(width, max(2, 1 + budget))
++                return runner.single_request_verify_layout(width)
+         if self._ragged_verify_mode is RaggedVerifyMode.COMPACT and (
+             self.is_verify_all
+             or (
+@@ -840,6 +854,11 @@ def verify_layout_graph_num_tokens_floor(
+     return num_reqs * verify_num_draft_tokens
+ 
+ 
++def _single_width_runner(model_runner):
++    runner = getattr(model_runner, "decode_cuda_graph_runner", None)
++    return runner if getattr(runner, "dspark_single_widths", False) else None
++
++
+ def ragged_capture_num_tokens(*, model_runner) -> Optional[list[int]]:
+     runner = model_runner.decode_cuda_graph_runner
+     if runner is None or not runner.ragged_verify_mode:
+@@ -1025,6 +1044,7 @@ class HostConfidenceBudgetPlanner:
+     ) -> None:
+         cfg.validate()
+         self.sps_table = sps_table
++        self._single_step_seconds: Optional[list[float]] = None
+         self.cfg = cfg
+         self._model_runner = model_runner
+         self.forced_budget_frac: Optional[float] = None
+@@ -1061,14 +1081,53 @@ class HostConfidenceBudgetPlanner:
+             forced_budget = max(0, int(float(forced_frac) * full_budget))
+             self.last_decision = VerifyBudgetDecision(budget=forced_budget)
+             return forced_budget
+-        decision = compute_verify_token_budget(
+-            history_survival_probs=survival,
+-            sps_table=self.sps_table,
+-            cfg=self.cfg,
+-        )
++        if (
++            survival.shape[0] == 1
++            and _single_width_runner(self._model_runner) is not None
++        ):
++            decision = self._price_single_prefix(survival)
++        else:
++            decision = compute_verify_token_budget(
++                history_survival_probs=survival,
++                sps_table=self.sps_table,
++                cfg=self.cfg,
++            )
+         self.last_decision = decision
+         return decision.budget
+ 
++    def _price_single_prefix(self, survival: torch.Tensor) -> VerifyBudgetDecision:
++        # The CPU relay has already applied lag and generation checks. One
++        # request has monotone prefix survival: no sort, tensor probes, or
++        # bucketize needed. Price actual graphs (anchor + 1..gamma drafts).
++        if self._single_step_seconds is None:
++            table = self.sps_table
++            times = []
++            for budget in range(1, self.cfg.gamma + 1):
++                if isinstance(table, SpsAdditiveCostTable):
++                    seconds = table.step_time(num_reqs=1, budget=budget)
++                else:
++                    rate = table.lookup(1 + budget)
++                    seconds = 1.0 / rate if rate > 0 else 0.0
++                if not math.isfinite(seconds) or seconds <= 0:
++                    raise ValueError(f"Invalid DSpark SPS cost at width {budget + 1}")
++                times.append(seconds)
++            self._single_step_seconds = times
++
++        expected = 1.0  # anchor
++        best_budget, best_theta = 1, 0.0
++        for budget, (prob, seconds) in enumerate(
++            zip(survival[0].tolist(), self._single_step_seconds), start=1
++        ):
++            expected += prob
++            theta = expected / seconds
++            if theta > best_theta:
++                best_budget, best_theta = budget, theta
++        return VerifyBudgetDecision(
++            budget=best_budget,
++            predicted_step_seconds=self._single_step_seconds[best_budget - 1],
++            predicted_theta=best_theta,
++        )
++
+     def take_last_decision(self) -> Optional[VerifyBudgetDecision]:
+         decision = self.last_decision
+         self.last_decision = None
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_verify.py b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+index d7136cb..a69cbe9 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_verify.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+@@ -479,18 +479,28 @@ class TargetVerifyExecutor:
+         bs: int,
+         device: str,
+         verify_window: VerifyWindow,
++        verify_ids_2d: Optional[torch.Tensor] = None,
+         inject_gate: bool = False,
+     ) -> tuple[TargetVerifyResult, torch.Tensor]:
+         stride = self.verify_num_draft_tokens
+         full_block = layout.is_full_block(stride)
+-        if full_block:
+-            # Nothing to pack: the verify rows are the verify window.
+-            verify_ids_2d = torch.cat((draft_block_ids[:, :1], draft_tokens), dim=1)
++        # A single unpadded prefix is already contiguous in the planned
++        # window. Keep the column selector so every physical KV space also
++        # sees the prefix, not the full stride. IDs may be folded by the draft.
++        single_prefix = (
++            bs == 1
++            and verify_ids_2d is not None
++            and layout.total_verify_tokens == layout.graph_num_tokens
++        )
++        if full_block or single_prefix:
++            if verify_ids_2d is None:
++                verify_ids_2d = torch.cat((draft_block_ids[:, :1], draft_tokens), dim=1)
++            rows = slice(None, layout.graph_num_tokens)
+             ragged_window = RaggedVerifyWindow(
+-                positions=verify_window.positions_2d.reshape(-1),
+-                verify_cache_loc=verify_window.verify_cache_loc,
+-                verify_ids=verify_ids_2d.reshape(-1).to(torch.int64),
+-                window_index=None,
++                positions=verify_window.positions_2d.reshape(-1)[rows],
++                verify_cache_loc=verify_window.verify_cache_loc.reshape(-1)[rows],
++                verify_ids=verify_ids_2d.reshape(-1)[rows].to(torch.int64),
++                window_index=None if full_block else rows,
+             )
+         else:
+             ragged_window = BuildRaggedVerifyWindow.execute(
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+index 9354ab5..cec7dc0 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -1342,6 +1342,7 @@ class DSparkWorkerV2(BaseSpecWorker):
+                     bs=bs,
+                     device=device,
+                     verify_window=verify_window,
++                    verify_ids_2d=verify_ids_2d,
+                     inject_gate=fold_eligible,
+                 )
+             else:
+diff --git a/python/sglang/srt/speculative/online_acceptance_estimator.py b/python/sglang/srt/speculative/online_acceptance_estimator.py
+index 4922524..53a74f3 100644
+--- a/python/sglang/srt/speculative/online_acceptance_estimator.py
++++ b/python/sglang/srt/speculative/online_acceptance_estimator.py
+@@ -146,7 +146,12 @@ class OnlineAcceptanceEstimator:
+             self._refit()
+ 
+     def _refit(self) -> None:
+-        log = self._log_rank and _should_log_refit(self.refit_ct + 1)
++        # Formatting the report reads CUDA tensors back to the host.
++        log = (
++            self._log_rank
++            and _should_log_refit(self.refit_ct + 1)
++            and logger.isEnabledFor(logging.INFO)
++        )
+         if log:
+             round_counts = self._round_counts.clone()
+         RefitAcceptance.execute(

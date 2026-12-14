@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sglang-trellis"
+version = "0.2.0"
+description = "SGLang plugin and Blackwell CUDA kernels for Box-12 mixed-bit Trellis MoE, 5-bit b5c dense/unembed, and glob8_k4_v3_pk8 TurboQuant global KV"
+license = "FSL-1.1-ALv2"
+requires-python = ">=3.10"
+dependencies = [
+    "safetensors>=0.4.3",
+]
+
+[project.entry-points."sglang.srt.plugins"]
+trellis = "sglang_trellis.sglang_plugin:register_plugin"
+
+[tool.setuptools.packages.find]
+include = ["sglang_trellis*"]
